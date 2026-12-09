@@ -326,7 +326,7 @@
 
   <!-- Import / Export Modal -->
   <div id="io-modal" class="hidden fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-[var(--background)]/75 backdrop-blur-sm p-0 sm:p-4" role="dialog" aria-modal="true">
-    <div id="io-sheet" class="w-full sm:max-w-md bg-[var(--card)] border border-[var(--border)] rounded-t-2xl sm:rounded-2xl p-4 sm:p-5 space-y-3 shadow-2xl sheet-enter">
+    <div id="io-sheet" class="w-full sm:max-w-lg bg-[var(--card)] border border-[var(--border)] rounded-t-2xl sm:rounded-2xl p-4 sm:p-5 space-y-3 max-h-[88vh] overflow-y-auto shadow-2xl sheet-enter">
       <!-- Populated dynamically -->
     </div>
   </div>
@@ -1448,15 +1448,130 @@
         toastTimer = setTimeout(function () { el.classList.add('hidden'); }, 2200);
       }
 
-      function copyCode(code) {
+      function fallbackCopyText(text, fallbackEl) {
+        if (fallbackEl && typeof fallbackEl.select === 'function') {
+          try {
+            fallbackEl.focus();
+            fallbackEl.select();
+            if (typeof fallbackEl.setSelectionRange === 'function') {
+              fallbackEl.setSelectionRange(0, text.length);
+            }
+            if (document.execCommand && document.execCommand('copy')) return true;
+          } catch (e) {}
+        }
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', 'readonly');
+          ta.style.position = 'fixed';
+          ta.style.top = '-9999px';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          if (typeof ta.setSelectionRange === 'function') {
+            ta.setSelectionRange(0, text.length);
+          }
+          const ok = Boolean(document.execCommand && document.execCommand('copy'));
+          document.body.removeChild(ta);
+          return ok;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function copyTextWithFallback(text, successMsg, fallbackEl) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(code).then(function () {
-            showToast('已複製密碼：' + code);
+          navigator.clipboard.writeText(text).then(function () {
+            showToast(successMsg);
           }).catch(function () {
-            showToast('密碼：' + code);
+            if (fallbackCopyText(text, fallbackEl)) {
+              showToast(successMsg);
+            } else {
+              showToast('請長按框內文字手動複製');
+            }
           });
+        } else if (fallbackCopyText(text, fallbackEl)) {
+          showToast(successMsg);
         } else {
-          showToast('密碼：' + code);
+          showToast('請長按框內文字手動複製');
+        }
+      }
+
+      function copyCode(code) {
+        copyTextWithFallback(code, '已複製密碼：' + code);
+      }
+
+      function encodeProgressCode(checkedMap) {
+        const byteLen = Math.ceil(ITEMS.length / 8);
+        const bytes = new Uint8Array(byteLen);
+        for (let i = 0; i < ITEMS.length; i++) {
+          if (checkedMap && checkedMap[ITEMS[i].id]) {
+            bytes[i >> 3] |= (1 << (i & 7));
+          }
+        }
+        let bin = '';
+        for (let i = 0; i < byteLen; i++) {
+          bin += String.fromCharCode(bytes[i]);
+        }
+        const b64 = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        return 'GTA6C1-' + b64;
+      }
+
+      function buildSyncUrl(code) {
+        try {
+          const proto = window.location && window.location.protocol;
+          if ((proto === 'http:' || proto === 'https:') && window.location.origin && window.location.origin !== 'null') {
+            return window.location.origin + window.location.pathname + '#sync=' + encodeURIComponent(code);
+          }
+        } catch (e) {}
+        return '';
+      }
+
+      function parseProgressPayload(rawText) {
+        const str = String(rawText || '').trim();
+        if (!str) {
+          return { ok: false, error: '請先貼上備份碼、同步連結或匯入檔案' };
+        }
+        const mCode = str.match(/(?:GTA6C1|gta6c1)-([A-Za-z0-9_-]{16,32})/);
+        if (mCode) {
+          try {
+            let b64 = mCode[1].replace(/-/g, '+').replace(/_/g, '/');
+            while (b64.length % 4) b64 += '=';
+            const bin = atob(b64);
+            const expectedBytes = Math.ceil(ITEMS.length / 8);
+            if (bin.length !== expectedBytes) {
+              return { ok: false, error: '備份碼長度不符，請確認是否複製完整（應為 GTA6C1-...）' };
+            }
+            const checked = {};
+            for (let i = 0; i < ITEMS.length; i++) {
+              if ((bin.charCodeAt(i >> 3) & (1 << (i & 7))) !== 0) {
+                checked[ITEMS[i].id] = true;
+              }
+            }
+            return { ok: true, format: 'code', checked: checked, count: Object.keys(checked).length };
+          } catch (err) {
+            return { ok: false, error: '備份碼解析失敗，請確認字元是否被截斷' };
+          }
+        }
+        try {
+          const data = JSON.parse(str);
+          const checked = {};
+          if (data && Array.isArray(data.checked)) {
+            data.checked.forEach(function (cid) {
+              if (byId(cid)) checked[cid] = true;
+            });
+            return { ok: true, format: 'json', checked: checked, count: Object.keys(checked).length };
+          }
+          if (data && data.checked && typeof data.checked === 'object') {
+            Object.keys(data.checked).forEach(function (cid) {
+              if (data.checked[cid] && byId(cid)) checked[cid] = true;
+            });
+            return { ok: true, format: 'json', checked: checked, count: Object.keys(checked).length };
+          }
+          return { ok: false, error: 'JSON 格式不符：找不到有效的進度資料' };
+        } catch (err) {
+          return { ok: false, error: '格式無法辨識：請確認貼上完整的 GTA6C1-... 備份碼、同步連結或 JSON 檔' };
         }
       }
 
@@ -2216,6 +2331,7 @@
             '<div class="flex flex-wrap gap-2 pt-1">' +
               '<button data-action="switch-tab" data-tab="map" class="px-3.5 py-2 rounded-xl text-xs font-semibold btn-primary cursor-pointer">🗺️ 開啟互動地圖</button>' +
               '<button data-action="switch-tab" data-tab="checklist" class="px-3.5 py-2 rounded-xl text-xs font-semibold btn-secondary cursor-pointer">✅ 打開總 Checklist</button>' +
+              '<button data-action="open-io" class="px-3.5 py-2 rounded-xl text-xs font-semibold btn-secondary cursor-pointer">💾 備份／同步進度</button>' +
             '</div>' +
           '</section>'
         );
@@ -2982,7 +3098,7 @@
             '<div class="flex flex-wrap items-center justify-between gap-3">' +
               '<div>' +
                 '<h2 class="text-lg font-bold">第一章總進度 Checklist</h2>' +
-                '<p class="text-xs text-[var(--muted-foreground)]">勾選進度自動保存於本機瀏覽器，支援匯出備份</p>' +
+                '<p class="text-xs text-[var(--muted-foreground)]">勾選進度自動保存在本機，可複製備份碼或同步連結換手機還原</p>' +
               '</div>' +
               '<div class="text-right">' +
                 '<div class="text-2xl font-extrabold tabular-nums text-[var(--primary)]">' + pct + '%</div>' +
@@ -2995,7 +3111,7 @@
             '<div class="rounded-xl p-3 surface-subtle flex flex-wrap items-center justify-between gap-2">' +
               '<span class="text-xs font-bold text-[var(--error)]">⚠️ 防錯過關鍵進度：' + stats.missDone + ' / ' + stats.missTotal + ' 項 (' + missPct + '%)</span>' +
               '<div class="flex flex-wrap gap-1.5">' +
-                '<button data-action="open-io" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold btn-secondary cursor-pointer">備份 / 匯入</button>' +
+                '<button data-action="open-io" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold btn-secondary cursor-pointer">💾 備份／匯入</button>' +
                 '<button data-action="reset-all" class="px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ' +
                   (STATE.resetArmed ? 'bg-[var(--error)] text-[var(--primary-foreground)]' : 'badge-missable') + '">' +
                   (STATE.resetArmed ? '再點一次確認清空' : '重置進度') +
@@ -3156,21 +3272,96 @@
         document.getElementById('detail-modal').classList.add('hidden');
       }
 
-      function openIOModal() {
-        const jsonStr = JSON.stringify({ v: 1, checked: Object.keys(STATE.checked) });
+      function updateIOPreview() {
+        const ta = document.getElementById('io-import-input');
+        const box = document.getElementById('io-preview');
+        if (!ta || !box) return;
+        const raw = ta.value.trim();
+        if (!raw) {
+          box.className = 'text-xs font-medium min-h-[18px] text-[var(--muted-foreground)]';
+          box.textContent = '貼上備份碼、完整同步連結，或讀取備份檔即可預覽項目數量。';
+          return;
+        }
+        const parsed = parseProgressPayload(raw);
+        if (parsed.ok) {
+          const merged = Object.assign({}, STATE.checked, parsed.checked);
+          const mergedCount = Object.keys(merged).filter(function (id) { return Boolean(byId(id)); }).length;
+          box.className = 'text-xs font-semibold min-h-[18px] text-[var(--success)]';
+          box.textContent = '✓ 有效備份：包含 ' + parsed.count + ' / ' + ITEMS.length + ' 項完成紀錄（合併後共 ' + mergedCount + ' 項）';
+        } else {
+          box.className = 'text-xs font-semibold min-h-[18px] text-[var(--error)]';
+          box.textContent = parsed.error;
+        }
+      }
+
+      function openIOModal(prefillVal) {
+        const code = encodeProgressCode(STATE.checked);
+        const doneCount = getStats().done;
         const sheet = document.getElementById('io-sheet');
         sheet.innerHTML = (
-          '<div class="flex items-center justify-between">' +
-            '<h3 class="text-base font-bold">進度備份與還原</h3>' +
-            '<button data-action="close-io" class="w-8 h-8 rounded-full btn-secondary flex items-center justify-center text-sm font-bold cursor-pointer">✕</button>' +
+          '<div class="flex items-center justify-between gap-2">' +
+            '<div class="flex flex-wrap items-center gap-2 min-w-0">' +
+              '<h3 class="text-base font-bold">💾 進度備份與跨裝置還原</h3>' +
+              '<span class="text-xs font-semibold px-2 py-0.5 rounded-full badge-primary tabular-nums">目前已完成 ' + doneCount + ' / ' + ITEMS.length + ' 項</span>' +
+            '</div>' +
+            '<button data-action="close-io" class="w-8 h-8 rounded-full btn-secondary flex items-center justify-center text-sm font-bold shrink-0 cursor-pointer" aria-label="關閉">✕</button>' +
           '</div>' +
-          '<p class="text-xs text-[var(--muted-foreground)]">可將目前進度複製到備忘錄，或貼上之前的 JSON 還原勾選紀錄。</p>' +
-          '<textarea id="io-textarea" rows="4" class="w-full p-2.5 rounded-xl text-xs font-mono bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)]">' + esc(jsonStr) + '</textarea>' +
-          '<div class="flex gap-2">' +
-            '<button data-action="io-copy" class="flex-1 py-2 rounded-xl text-xs font-bold btn-secondary cursor-pointer">複製目前進度</button>' +
-            '<button data-action="io-import" class="flex-1 py-2 rounded-xl text-xs font-bold btn-primary cursor-pointer">匯入並覆蓋</button>' +
-          '</div>'
+
+          '<section class="surface-subtle rounded-xl p-3 space-y-2.5">' +
+            '<div class="flex items-center justify-between gap-2">' +
+              '<span class="text-xs font-bold">1. 匯出目前進度</span>' +
+              '<span class="text-xs text-[var(--muted-foreground)]">25 字元精簡代碼</span>' +
+            '</div>' +
+            '<input id="io-export-code" type="text" readonly value="' + esc(code) + '" class="w-full px-3 py-2 rounded-lg text-xs font-mono font-bold bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)] select-all" />' +
+            '<div class="grid grid-cols-2 gap-2">' +
+              '<button data-action="io-copy-code" class="py-2 px-3 rounded-xl text-xs font-bold btn-primary cursor-pointer hover:opacity-90 transition">📋 複製備份碼</button>' +
+              '<button data-action="io-copy-link" class="py-2 px-3 rounded-xl text-xs font-bold btn-secondary cursor-pointer hover:opacity-90 transition">🔗 複製同步連結</button>' +
+            '</div>' +
+            '<div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">' +
+              '<span class="text-xs text-[var(--muted-foreground)]">傳連結給自己點開即還原，或下載檔案留存</span>' +
+              '<button data-action="io-download-json" class="text-xs font-semibold text-[var(--link)] hover:underline cursor-pointer shrink-0">⬇️ 下載 .json 備份檔</button>' +
+            '</div>' +
+          '</section>' +
+
+          '<section class="surface-subtle rounded-xl p-3 space-y-2.5">' +
+            '<div class="flex flex-wrap items-center justify-between gap-2">' +
+              '<span class="text-xs font-bold">2. 還原／匯入進度</span>' +
+              '<div class="flex items-center gap-1.5">' +
+                '<button data-action="io-paste" class="px-2.5 py-1 rounded-lg text-xs font-semibold btn-secondary cursor-pointer">📋 貼上</button>' +
+                '<label class="px-2.5 py-1 rounded-lg text-xs font-semibold btn-secondary cursor-pointer inline-flex items-center">⬆️ 讀取檔案<input id="io-file-input" type="file" accept=".json,.txt,application/json,text/plain" class="hidden" /></label>' +
+              '</div>' +
+            '</div>' +
+            '<textarea id="io-import-input" rows="2" placeholder="貼上 GTA6C1-... 備份碼、同步連結或備份 JSON..." class="w-full p-2.5 rounded-lg text-xs font-mono bg-[var(--background)] border border-[var(--border)] text-[var(--foreground)]">' + esc(prefillVal || '') + '</textarea>' +
+            '<div id="io-preview" class="text-xs font-semibold min-h-[18px]"></div>' +
+            '<div class="grid grid-cols-2 gap-2">' +
+              '<button data-action="io-import-merge" class="py-2 px-3 rounded-xl text-xs font-bold btn-primary cursor-pointer hover:opacity-90 transition">➕ 合併匯入（推薦）</button>' +
+              '<button data-action="io-import-overwrite" class="py-2 px-3 rounded-xl text-xs font-bold btn-secondary cursor-pointer hover:opacity-90 transition">🔄 完全覆蓋還原</button>' +
+            '</div>' +
+          '</section>'
         );
+
+        const ta = document.getElementById('io-import-input');
+        if (ta) {
+          ta.addEventListener('input', updateIOPreview);
+        }
+        const fileEl = document.getElementById('io-file-input');
+        if (fileEl) {
+          fileEl.addEventListener('change', function () {
+            const file = fileEl.files && fileEl.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = function () {
+              const inputBox = document.getElementById('io-import-input');
+              if (inputBox) {
+                inputBox.value = String(reader.result || '').trim();
+                updateIOPreview();
+                showToast('已讀取檔案內容，請點選合併或覆蓋');
+              }
+            };
+            reader.readAsText(file);
+          });
+        }
+        updateIOPreview();
         document.getElementById('io-modal').classList.remove('hidden');
       }
 
@@ -3466,32 +3657,115 @@
           openIOModal();
         } else if (action === 'close-io') {
           closeIOModal();
-        } else if (action === 'io-copy') {
-          const ta = document.getElementById('io-textarea');
-          if (ta) copyCode(ta.value);
-        } else if (action === 'io-import') {
-          const ta = document.getElementById('io-textarea');
-          if (!ta) return;
-          try {
-            const data = JSON.parse(ta.value);
-            if (!data || !Array.isArray(data.checked)) throw new Error('bad');
-            const next = {};
-            data.checked.forEach(function (cid) {
-              if (byId(cid)) next[cid] = true;
-            });
-            STATE.checked = next;
-            saveChecked(STATE.checked);
-            closeIOModal();
-            showToast('已成功匯入進度');
-            renderApp();
-          } catch (err) {
-            showToast('格式錯誤：請貼上正確的備份 JSON');
+        } else if (action === 'io-copy-code') {
+          const code = encodeProgressCode(STATE.checked);
+          const doneCount = getStats().done;
+          copyTextWithFallback(code, '已複製進度備份碼（共 ' + doneCount + ' 項）', document.getElementById('io-export-code'));
+        } else if (action === 'io-copy-link') {
+          const code = encodeProgressCode(STATE.checked);
+          const doneCount = getStats().done;
+          const url = buildSyncUrl(code);
+          if (url) {
+            copyTextWithFallback(url, '已複製跨裝置同步連結！傳給自己點擊即可還原');
+          } else {
+            copyTextWithFallback(code, '目前為本機預覽，已複製備份碼（共 ' + doneCount + ' 項）', document.getElementById('io-export-code'));
           }
+        } else if (action === 'io-download-json') {
+          const payload = JSON.stringify({
+            v: 2,
+            exportedAt: new Date().toISOString(),
+            code: encodeProgressCode(STATE.checked),
+            checked: Object.keys(STATE.checked)
+          }, null, 2);
+          try {
+            const blob = new Blob([payload], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'gta6-ch1-progress.json';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+            showToast('已下載進度備份檔');
+          } catch (err) {
+            showToast('下載失敗，請改用複製備份碼');
+          }
+        } else if (action === 'io-paste') {
+          const ta = document.getElementById('io-import-input');
+          if (navigator.clipboard && navigator.clipboard.readText) {
+            navigator.clipboard.readText().then(function (txt) {
+              if (ta) {
+                ta.value = String(txt || '').trim();
+                updateIOPreview();
+                showToast('已貼上剪貼簿內容');
+              }
+            }).catch(function () {
+              if (ta) ta.focus();
+              showToast('請在輸入框長按「貼上」');
+            });
+          } else {
+            if (ta) ta.focus();
+            showToast('請在輸入框長按「貼上」');
+          }
+        } else if (action === 'io-import-merge' || action === 'io-import-overwrite') {
+          const ta = document.getElementById('io-import-input');
+          if (!ta) return;
+          const parsed = parseProgressPayload(ta.value);
+          if (!parsed.ok) {
+            showToast(parsed.error);
+            return;
+          }
+          const isMerge = action === 'io-import-merge';
+          STATE.checked = isMerge ? Object.assign({}, STATE.checked, parsed.checked) : parsed.checked;
+          saveChecked(STATE.checked);
+          closeIOModal();
+          renderApp();
+          const finalDone = getStats().done;
+          showToast(isMerge
+            ? ('已合併匯入！目前已完成 ' + finalDone + ' / ' + ITEMS.length + ' 項')
+            : ('已覆蓋還原至備份進度（' + finalDone + ' / ' + ITEMS.length + ' 項）'));
         }
       });
 
+      function handleSyncHash() {
+        const hash = String(window.location.hash || '');
+        const m = hash.match(/#sync=([^&]+)/i);
+        if (!m) return;
+        try {
+          if (window.history && window.history.replaceState) {
+            window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          }
+        } catch (e) {}
+        let raw = '';
+        try {
+          raw = decodeURIComponent(m[1]);
+        } catch (e) {
+          raw = m[1];
+        }
+        const parsed = parseProgressPayload(raw);
+        if (!parsed.ok) {
+          showToast('同步連結格式無效，未變更目前進度');
+          return;
+        }
+        const curCount = Object.keys(STATE.checked).filter(function (id) { return Boolean(byId(id)); }).length;
+        if (curCount === 0) {
+          STATE.checked = parsed.checked;
+          saveChecked(STATE.checked);
+          renderApp();
+          showToast('🎉 已從同步連結自動還原 ' + parsed.count + ' 項進度！');
+        } else {
+          renderApp();
+          openIOModal(encodeProgressCode(parsed.checked));
+          showToast('偵測到同步連結（' + parsed.count + ' 項），請選擇合併或覆蓋');
+        }
+      }
+
+      window.addEventListener('hashchange', handleSyncHash);
+
       // Boot
       renderApp();
+      handleSyncHash();
     })();
   </script>
   <script>
